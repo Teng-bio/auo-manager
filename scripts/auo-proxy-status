@@ -1,0 +1,99 @@
+#!/bin/bash
+# auo-proxy-status: 查看代理状态
+
+PROXY_PID_FILE="$HOME/.auo/proxy.pid"
+PROXY_LOG_FILE="$HOME/.auo/proxy.log"
+PROXY_PORT=18080
+
+# 颜色定义
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+echo -e "${BLUE}=== auo-proxy 状态 ===${NC}\n"
+
+# 检查进程状态
+if [ ! -f "$PROXY_PID_FILE" ]; then
+    echo -e "${RED}✗ 代理未运行${NC}"
+    echo -e "\n使用 ${BLUE}auo-proxy-start${NC} 启动代理"
+    exit 1
+fi
+
+PID=$(cat "$PROXY_PID_FILE")
+
+if ! ps -p "$PID" > /dev/null 2>&1; then
+    echo -e "${RED}✗ 代理未运行 (PID 文件过期)${NC}"
+    rm -f "$PROXY_PID_FILE"
+    echo -e "\n使用 ${BLUE}auo-proxy-start${NC} 启动代理"
+    exit 1
+fi
+
+echo -e "${GREEN}✓ 代理正在运行${NC}"
+echo -e "  PID: ${CYAN}$PID${NC}"
+echo -e "  端口: ${CYAN}$PROXY_PORT${NC}"
+
+# 获取运行时间
+START_TIME=$(ps -p "$PID" -o lstart= 2>/dev/null)
+if [ -n "$START_TIME" ]; then
+    echo -e "  启动时间: ${CYAN}$START_TIME${NC}"
+fi
+
+# 获取内存使用
+MEM=$(ps -p "$PID" -o rss= 2>/dev/null)
+if [ -n "$MEM" ]; then
+    MEM_MB=$((MEM / 1024))
+    echo -e "  内存使用: ${CYAN}${MEM_MB}MB${NC}"
+fi
+
+# 获取代理状态
+echo -e "\n${BLUE}代理状态:${NC}"
+if curl -s -m 5 "http://localhost:$PROXY_PORT/_proxy/status" > /dev/null 2>&1; then
+    STATUS=$(curl -s -m 5 "http://localhost:$PROXY_PORT/_proxy/status")
+
+    # 解析 JSON
+    CURRENT_BACKEND=$(echo "$STATUS" | python3 -c "import sys, json; print(json.load(sys.stdin).get('current_backend', '?'))" 2>/dev/null)
+    REQUEST_COUNT=$(echo "$STATUS" | python3 -c "import sys, json; print(json.load(sys.stdin).get('request_count', 0))" 2>/dev/null)
+    ERROR_COUNT=$(echo "$STATUS" | python3 -c "import sys, json; print(json.load(sys.stdin).get('error_count', 0))" 2>/dev/null)
+    SWITCH_COUNT=$(echo "$STATUS" | python3 -c "import sys, json; print(json.load(sys.stdin).get('switch_count', 0))" 2>/dev/null)
+
+    echo -e "  当前端点: ${GREEN}$CURRENT_BACKEND${NC}"
+    echo -e "  请求次数: ${CYAN}$REQUEST_COUNT${NC}"
+    echo -e "  错误次数: ${CYAN}$ERROR_COUNT${NC}"
+    echo -e "  切换次数: ${CYAN}$SWITCH_COUNT${NC}"
+
+    # 显示健康状态
+    echo -e "\n${BLUE}端点健康状态:${NC}"
+    echo "$STATUS" | python3 << 'EOF'
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    health = data.get('health_status', {})
+    for idx, info in sorted(health.items()):
+        name = info.get('name', '?')
+        healthy = info.get('healthy')
+        latency = info.get('latency_ms', 0)
+
+        if healthy:
+            status = f"\033[0;32m✓ {latency:.0f}ms\033[0m"
+        else:
+            status = "\033[0;31m✗ 不可用\033[0m"
+
+        print(f"  [{idx}] {name}: {status}")
+except:
+    pass
+EOF
+else
+    echo -e "${RED}✗ 无法连接到代理${NC}"
+fi
+
+# 显示最近日志
+if [ -f "$PROXY_LOG_FILE" ]; then
+    echo -e "\n${BLUE}最近日志:${NC}"
+    tail -n 5 "$PROXY_LOG_FILE" | sed 's/^/  /'
+    echo -e "\n查看完整日志: ${BLUE}tail -f $PROXY_LOG_FILE${NC}"
+fi
+
+echo ""

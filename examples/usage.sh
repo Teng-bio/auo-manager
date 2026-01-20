@@ -1,0 +1,46 @@
+#!/bin/bash
+# auo-start 使用示例
+
+echo "=== auo-start 使用方式 ==="
+echo ""
+
+echo "1. 代理模式（推荐）- 自动故障切换"
+echo "   $ auo-start"
+echo ""
+echo "   特点："
+echo "   - 自动启动代理服务"
+echo "   - 运行时自动切换端点"
+echo "   - 无需重启 Claude Code"
+echo ""
+
+echo "2. 直连模式 - 传统方式"
+echo "   $ auo-start --no-proxy"
+echo ""
+echo "   特点："
+echo "   - 启动时选择最佳端点"
+echo "   - 不启动代理服务"
+echo "   - 简单直接"
+echo ""
+
+echo "3. 查看代理状态"
+echo "   $ auo-proxy-status"
+echo ""
+
+echo "4. 停止代理"
+echo "   $ auo-proxy-stop"
+echo ""
+
+echo "=== 完整示例 ==="
+echo ""
+echo "# 第一次使用"
+echo "auo --add                    # 添加 API 配置"
+echo "auo-start                    # 启动（代理模式）"
+echo ""
+echo "# 日常使用"
+echo "auo-start                    # 直接启动"
+echo ""
+echo "# 查看状态"
+echo "auo-proxy-status             # 查看代理状态"
+echo ""
+echo "# 如果代理有问题，使用直连模式"
+echo "auo-start --no-proxy         # 直连模式"

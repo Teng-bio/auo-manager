@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""
+auo-proxy: 本地 API 代理服务
+功能：
+- 监听本地端口，代理 Claude API 请求
+- 自动健康检查和故障切换
+- 支持运行时切换后端
+"""
+
+import asyncio
+import json
+import os
+import sys
+import time
+import signal
+from pathlib import Path
+
+try:
+    import aiohttp
+    from aiohttp import web
+except ImportError:
+    print("需要安装 aiohttp: pip install aiohttp")
+    sys.exit(1)
+
+# 配置
+PROXY_PORT = 18080
+CONFIG_FILE = Path.home() / ".auo" / "config.json"
+HEALTH_CHECK_INTERVAL = 300  # 秒 (5分钟) - 定期检查
+HEALTH_CHECK_ON_ERROR = True  # 错误时立即检查
+HEALTH_CHECK_AFTER_SWITCH = 60  # 切换后 60 秒再检查
+REQUEST_TIMEOUT = 120  # 秒
+RATE_LIMIT_RETRY_DELAY = 60  # 429 错误等待时间（秒）
+RATE_LIMIT_MAX_RETRIES = 2  # 429 错误最大重试次数
+
+class ProxyServer:
+    def __init__(self):
+        self.config = self.load_config()
+        self.current_index = self.config.get('currentIndex', 0)
+        self.providers = self.config.get('providers', [])
+        self.health_status = {}  # {index: (is_healthy, last_check_time, latency)}
+        self.request_count = 0
+        self.error_count = 0
+        self.switch_count = 0
+        self.last_switch_time = 0  # 上次切换时间
+        self.consecutive_errors = 0  # 连续错误次数
+
+    def load_config(self):
+        """加载 auo 配置"""
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE) as f:
+                return json.load(f)
+        return {"providers": [], "currentIndex": 0}
+
+    def reload_config(self):
+        """重新加载配置"""
+        self.config = self.load_config()
+        self.providers = self.config.get('providers', [])
+        print(f"[配置] 重新加载，共 {len(self.providers)} 个端点")
+
+    def get_current_provider(self):
+        """获取当前端点"""
+        if not self.providers or self.current_index >= len(self.providers):
+            return None
+        return self.providers[self.current_index]
+
+    def get_backend_url(self, provider):
+        """获取后端 URL"""
+        env = provider.get('env', {})
+        base_url = env.get('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')
+        if not base_url.startswith('http'):
+            base_url = f'https://{base_url}'
+        return base_url.rstrip('/')
+
+    def get_auth_token(self, provider):
+        """获取认证令牌"""
+        env = provider.get('env', {})
+        return env.get('ANTHROPIC_AUTH_TOKEN', '')
+
+    async def check_health(self, index, force=False):
+        """检查端点健康状态
+
+        Args:
+            index: 端点索引
+            force: 强制检查，忽略缓存
+        """
+        if index >= len(self.providers):
+            return False, 0
+
+        # 如果不是强制检查，且最近检查过（60秒内），使用缓存
+        if not force and index in self.health_status:
+            is_healthy, last_check, latency = self.health_status[index]
+            if time.time() - last_check < 60:
+                return is_healthy, latency
+
+        provider = self.providers[index]
+        base_url = self.get_backend_url(provider)
+        token = self.get_auth_token(provider)
+
+        url = f"{base_url}/v1/messages"
+        payload = {
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}]
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": token,
+            "anthropic-version": "2023-06-01"
+        }
+
+        start = time.time()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
+                    latency = (time.time() - start) * 1000
+
+                    # 检查状态码
+                    if resp.status != 200:
+                        self.health_status[index] = (False, time.time(), latency)
+                        return False, latency
+
+                    # 检查响应内容是否为有效 JSON
+                    try:
+                        body = await resp.text()
+                        response_json = json.loads(body)
+
+                        # 检查是否包含 Claude API 的响应字段
+                        if 'content' in response_json or 'error' in response_json:
+                            is_healthy = 'content' in response_json  # 有 content 才算健康
+                            self.health_status[index] = (is_healthy, time.time(), latency)
+                            return is_healthy, latency
+
+                        # 如果响应是 HTML（Cloudflare 挑战页面）
+                        if body.strip().startswith('<'):
+                            self.health_status[index] = (False, time.time(), latency)
+                            return False, latency
+                    except json.JSONDecodeError:
+                        # 无法解析为 JSON
+                        self.health_status[index] = (False, time.time(), latency)
+                        return False, latency
+
+                    # 默认不健康
+                    self.health_status[index] = (False, time.time(), latency)
+                    return False, latency
+
+        except Exception as e:
+            self.health_status[index] = (False, time.time(), 0)
+            return False, 0
+
+    async def find_healthy_backend(self):
+        """找到一个健康的后端"""
+        # 先检查当前的
+        is_healthy, latency = await self.check_health(self.current_index)
+        if is_healthy:
+            return self.current_index
+
+        # 检查其他后端
+        for i in range(len(self.providers)):
+            if i == self.current_index:
+                continue
+            is_healthy, latency = await self.check_health(i)
+            if is_healthy:
+                return i
+
+        return None
+
+    async def switch_backend(self, new_index):
+        """切换到新后端"""
+        if new_index == self.current_index:
+            return
+
+        old_name = self.providers[self.current_index].get('name', f'配置{self.current_index}')
+        new_name = self.providers[new_index].get('name', f'配置{new_index}')
+
+        self.current_index = new_index
+        self.switch_count += 1
+        self.last_switch_time = time.time()
+        self.consecutive_errors = 0  # 重置连续错误计数
+
+        # 同步更新配置文件
+        self.config['currentIndex'] = new_index
+        with open(CONFIG_FILE, 'w') as f:
+            json.dump(self.config, f, indent=2, ensure_ascii=False)
+
+        print(f"[切换] {old_name} -> {new_name} (第 {self.switch_count} 次切换)")
+
+    async def proxy_request(self, request):
+        """代理请求到后端"""
+        self.request_count += 1
+
+        # 获取请求路径
+        path = request.path
+
+        # 读取请求体
+        try:
+            body = await request.read()
+        except Exception:
+            body = b''
+
+        # 获取请求头（过滤掉 hop-by-hop 头）
+        hop_headers = {'host', 'connection', 'keep-alive', 'transfer-encoding',
+                       'te', 'trailer', 'proxy-authorization', 'proxy-authenticate'}
+        headers = {k: v for k, v in request.headers.items()
+                   if k.lower() not in hop_headers}
+
+        # 尝试转发请求
+        max_retries = len(self.providers)
+        last_error = None
+        rate_limit_retries = 0  # 429 错误重试计数
+
+        for attempt in range(max_retries):
+            provider = self.get_current_provider()
+            if not provider:
+                return web.Response(status=503, text="No backend available")
+
+            base_url = self.get_backend_url(provider)
+            token = self.get_auth_token(provider)
+            target_url = f"{base_url}{path}"
+
+            # 更新认证头
+            headers['x-api-key'] = token
+            if 'authorization' in {k.lower() for k in headers}:
+                headers = {k: v for k, v in headers.items() if k.lower() != 'authorization'}
+            headers['Authorization'] = f'Bearer {token}'
+
+            try:
+                timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.request(
+                        method=request.method,
+                        url=target_url,
+                        headers=headers,
+                        data=body,
+                        ssl=True
+                    ) as resp:
+                        # 读取响应
+                        resp_body = await resp.read()
+                        resp_headers = {k: v for k, v in resp.headers.items()
+                                       if k.lower() not in hop_headers}
+
+                        # 检测 Cloudflare 挑战页面
+                        try:
+                            body_text = resp_body.decode('utf-8', errors='ignore')
+                            if body_text.strip().startswith('<') and ('cloudflare' in body_text.lower() or 'cf-ray' in resp_headers):
+                                provider_name = provider.get('name', '?')
+                                print(f"[Cloudflare] {provider_name} 返回挑战页面，切换端点")
+                                raise Exception("Cloudflare challenge detected")
+                        except UnicodeDecodeError:
+                            pass
+
+                        # 特殊处理 429 错误（速率限制）
+                        if resp.status == 429:
+                            if rate_limit_retries < RATE_LIMIT_MAX_RETRIES:
+                                rate_limit_retries += 1
+                                # 尝试从响应头获取 Retry-After
+                                retry_after = resp_headers.get('Retry-After', str(RATE_LIMIT_RETRY_DELAY))
+                                try:
+                                    wait_time = int(retry_after)
+                                except ValueError:
+                                    wait_time = RATE_LIMIT_RETRY_DELAY
+
+                                provider_name = provider.get('name', '?')
+                                print(f"[速率限制] {provider_name} 返回 429，等待 {wait_time} 秒后重试 ({rate_limit_retries}/{RATE_LIMIT_MAX_RETRIES})")
+                                await asyncio.sleep(wait_time)
+                                continue  # 重试当前端点
+                            else:
+                                # 达到最大重试次数，切换端点
+                                print(f"[速率限制] 达到最大重试次数，切换端点")
+                                raise Exception(f"Rate limit exceeded after {RATE_LIMIT_MAX_RETRIES} retries")
+
+                        # 检查其他错误状态
+                        if resp.status >= 500:
+                            raise Exception(f"Backend error: {resp.status}")
+
+                        # 请求成功，重置连续错误计数
+                        self.consecutive_errors = 0
+                        return web.Response(
+                            status=resp.status,
+                            body=resp_body,
+                            headers=resp_headers
+                        )
+
+            except Exception as e:
+                last_error = e
+                self.error_count += 1
+                self.consecutive_errors += 1
+                print(f"[错误] 请求失败 ({provider.get('name', '?')}): {e}")
+
+                # 如果连续错误，触发健康检查
+                if HEALTH_CHECK_ON_ERROR and self.consecutive_errors >= 2:
+                    print(f"[健康检查] 连续 {self.consecutive_errors} 次错误，触发检查")
+                    healthy_index = await self.find_healthy_backend()
+                    if healthy_index is not None and healthy_index != self.current_index:
+                        await self.switch_backend(healthy_index)
+                        rate_limit_retries = 0  # 重置 429 重试计数
+                        continue
+
+                # 尝试下一个（即使不健康）
+                next_index = (self.current_index + 1) % len(self.providers)
+                if next_index != self.current_index:
+                    await self.switch_backend(next_index)
+                    rate_limit_retries = 0  # 重置 429 重试计数
+                else:
+                    break
+
+        # 所有端点都失败了
+        error_msg = {
+            "error": {
+                "type": "proxy_error",
+                "message": "所有 API 端点都不可用",
+                "details": str(last_error),
+                "providers_tried": len(self.providers),
+                "suggestions": [
+                    "检查网络连接",
+                    "使用 'auo --list' 查看配置的端点",
+                    "使用 'auo --add' 添加新的端点",
+                    "使用 'auo-proxy-status' 查看代理状态"
+                ]
+            }
+        }
+        return web.Response(
+            status=503,
+            body=json.dumps(error_msg, ensure_ascii=False, indent=2),
+            headers={'Content-Type': 'application/json'}
+        )
+
+    async def handle_status(self, request):
+        """状态页面"""
+        status = {
+            "proxy_port": PROXY_PORT,
+            "current_index": self.current_index,
+            "current_backend": self.providers[self.current_index].get('name', '?') if self.providers else None,
+            "total_providers": len(self.providers),
+            "request_count": self.request_count,
+            "error_count": self.error_count,
+            "switch_count": self.switch_count,
+            "health_status": {
+                i: {
+                    "name": p.get('name', f'配置{i}'),
+                    "healthy": self.health_status.get(i, (None, 0, 0))[0],
+                    "latency_ms": self.health_status.get(i, (None, 0, 0))[2]
+                }
+                for i, p in enumerate(self.providers)
+            }
+        }
+        return web.json_response(status)
+
+    async def handle_switch(self, request):
+        """手动切换后端"""
+        try:
+            data = await request.json()
+            index = data.get('index')
+            if index is not None and 0 <= index < len(self.providers):
+                await self.switch_backend(index)
+                return web.json_response({"ok": True, "current_index": self.current_index})
+            return web.json_response({"ok": False, "error": "Invalid index"}, status=400)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+    async def handle_reload(self, request):
+        """重新加载配置"""
+        self.reload_config()
+        return web.json_response({"ok": True, "providers": len(self.providers)})
+
+    async def periodic_health_check(self):
+        """定期健康检查 - 智能策略"""
+        while True:
+            await asyncio.sleep(HEALTH_CHECK_INTERVAL)
+
+            # 如果最近刚切换过，跳过这次检查
+            if time.time() - self.last_switch_time < HEALTH_CHECK_AFTER_SWITCH:
+                continue
+
+            # 只检查当前端点
+            is_healthy, latency = await self.check_health(self.current_index, force=True)
+            name = self.providers[self.current_index].get('name', f'配置{self.current_index}')
+
+            if is_healthy:
+                print(f"[健康检查] {name}: ✓ {latency:.0f}ms")
+            else:
+                print(f"[健康检查] {name}: ✗ 不健康，尝试切换")
+                # 当前端点不健康，查找健康的
+                healthy_index = await self.find_healthy_backend()
+                if healthy_index is not None and healthy_index != self.current_index:
+                    await self.switch_backend(healthy_index)
+
+    def create_app(self):
+        """创建 Web 应用"""
+        app = web.Application()
+
+        # 管理接口
+        app.router.add_get('/_proxy/status', self.handle_status)
+        app.router.add_post('/_proxy/switch', self.handle_switch)
+        app.router.add_post('/_proxy/reload', self.handle_reload)
+
+        # 代理所有其他请求
+        app.router.add_route('*', '/{path:.*}', self.proxy_request)
+
+        return app
+
+    async def start(self):
+        """启动代理服务"""
+        # 初始健康检查
+        print(f"[启动] 检查后端健康状态...")
+        for i, p in enumerate(self.providers):
+            is_healthy, latency = await self.check_health(i)
+            name = p.get('name', f'配置{i}')
+            status = f"✓ {latency:.0f}ms" if is_healthy else "✗"
+            current = " (当前)" if i == self.current_index else ""
+            print(f"  [{i}] {name}: {status}{current}")
+
+        # 如果当前后端不健康，切换
+        if not self.health_status.get(self.current_index, (False,))[0]:
+            healthy = await self.find_healthy_backend()
+            if healthy is not None:
+                await self.switch_backend(healthy)
+
+        print(f"\n[启动] 代理服务运行在 http://localhost:{PROXY_PORT}")
+        print(f"[启动] 当前后端: {self.providers[self.current_index].get('name', '?')}")
+        print(f"\n管理接口:")
+        print(f"  状态: curl http://localhost:{PROXY_PORT}/_proxy/status")
+        print(f"  切换: curl -X POST http://localhost:{PROXY_PORT}/_proxy/switch -d '{{\"index\": 1}}'")
+        print(f"  重载: curl -X POST http://localhost:{PROXY_PORT}/_proxy/reload")
+        print(f"\n按 Ctrl+C 停止\n")
+
+        # 启动健康检查任务
+        asyncio.create_task(self.periodic_health_check())
+
+        # 启动 Web 服务器
+        app = self.create_app()
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, 'localhost', PROXY_PORT)
+        await site.start()
+
+        # 保持运行
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await runner.cleanup()
+
+
+def main():
+    print("\033[0;34m=== auo-proxy 本地代理服务 ===\033[0m\n")
+
+    # 检查配置
+    if not CONFIG_FILE.exists():
+        print(f"\033[0;31m错误: 配置文件不存在: {CONFIG_FILE}\033[0m")
+        sys.exit(1)
+
+    proxy = ProxyServer()
+
+    if not proxy.providers:
+        print("\033[0;31m错误: 没有配置任何 API 端点\033[0m")
+        sys.exit(1)
+
+    # 运行
+    try:
+        asyncio.run(proxy.start())
+    except KeyboardInterrupt:
+        print("\n[停止] 代理服务已关闭")
+
+
+if __name__ == '__main__':
+    main()
