@@ -1,0 +1,45 @@
+#!/bin/bash
+# auo 定时检测脚本
+# 检查当前配置是否可用，不可用则自动切换
+
+LOG_FILE="$HOME/.auo/monitor.log"
+LOCK_FILE="$HOME/.auo/monitor.lock"
+
+# 防止重复运行
+if [ -f "$LOCK_FILE" ]; then
+    exit 0
+fi
+
+touch "$LOCK_FILE"
+trap "rm -f $LOCK_FILE" EXIT
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始检测..." >> "$LOG_FILE"
+
+# 获取当前配置索引
+CURRENT_INDEX=$(python3 -c "
+import json
+with open('$HOME/.auo/config.json') as f:
+    config = json.load(f)
+    print(config['currentIndex'])
+" 2>/dev/null)
+
+# 测试当前配置是否可用
+export PNPM_HOME="/home/teng/.local/share/pnpm"
+export PATH="$PNPM_HOME:$PATH"
+
+TEST_OUTPUT=$(timeout 10 auo "hi" 2>&1 || echo "FAILED")
+
+if echo "$TEST_OUTPUT" | grep -q "FAILED\|error\|Error\|timeout\|failed to connect\|API Error"; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 当前配置[$CURRENT_INDEX]不可用，开始切换..." >> "$LOG_FILE"
+
+    # 运行自动切换
+    /home/teng/.local/bin/auo-auto-switch >> "$LOG_FILE" 2>&1
+
+    if [ $? -eq 0 ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✓ 切换成功" >> "$LOG_FILE"
+    else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✗ 切换失败，所有端点不可用" >> "$LOG_FILE"
+    fi
+else
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ✓ 当前配置[$CURRENT_INDEX]正常" >> "$LOG_FILE"
+fi

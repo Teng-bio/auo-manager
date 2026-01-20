@@ -1,0 +1,26 @@
+{
+  "version": "v2",
+  "providers": [
+    {
+      "name": "provider-name-1",
+      "description": "配置描述",
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://your-api-endpoint.com",
+        "ANTHROPIC_AUTH_TOKEN": "sk-your-token-here",
+        "ANTHROPIC_MODEL": "default",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+      }
+    },
+    {
+      "name": "provider-name-2",
+      "description": "另一个配置",
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://another-endpoint.com",
+        "ANTHROPIC_AUTH_TOKEN": "sk-another-token-here",
+        "ANTHROPIC_MODEL": "default",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+      }
+    }
+  ],
+  "currentIndex": 0
+}

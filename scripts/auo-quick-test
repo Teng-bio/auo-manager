@@ -1,0 +1,73 @@
+#!/bin/bash
+# auo 快速网络测试脚本
+# 只测试端点网络连通性（不测试 API 功能）
+
+set -e
+
+# 颜色定义
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+echo -e "${BLUE}=== auo 快速网络测试 ===${NC}\n"
+
+CONFIG_FILE="$HOME/.auo/config.json"
+
+# 读取所有端点并测试
+python3 << 'PYTHON_SCRIPT'
+import json
+import subprocess
+import sys
+from urllib.parse import urlparse
+
+config_file = "/home/teng/.auo/config.json"
+
+with open(config_file) as f:
+    config = json.load(f)
+
+providers = config['providers']
+working_index = -1
+
+for i, provider in enumerate(providers):
+    name = provider['name']
+    base_url = provider['env'].get('ANTHROPIC_BASE_URL', '')
+
+    # 解析主机名
+    if base_url:
+        parsed = urlparse(base_url if base_url.startswith('http') else f'https://{base_url}')
+        host = parsed.netloc or parsed.path
+    else:
+        host = 'api.anthropic.com'
+
+    print(f"\033[1;33m[{i}]\033[0m {name} ({host})")
+
+    # 测试连接（3秒超时）
+    try:
+        result = subprocess.run(
+            ['curl', '-sI', '-m', '3', f'https://{host}'],
+            capture_output=True,
+            timeout=5
+        )
+        if result.returncode == 0:
+            print(f"  \033[0;32m✓ 网络可达\033[0m")
+            if working_index == -1:
+                working_index = i
+        else:
+            print(f"  \033[0;31m✗ 网络不可达\033[0m")
+    except Exception as e:
+        print(f"  \033[0;31m✗ 测试失败\033[0m")
+    print()
+
+print("\033[0;34m=== 测试完成 ===\033[0m")
+
+if working_index >= 0:
+    print(f"\033[0;32m推荐使用配置 [{working_index}]\033[0m")
+    # 切换到该配置
+    subprocess.run(['auo', '--use', str(working_index)])
+    sys.exit(0)
+else:
+    print("\033[0;31m所有端点都不可达\033[0m")
+    sys.exit(1)
+PYTHON_SCRIPT

@@ -1,0 +1,153 @@
+# auo 后台监控和自动切换方案
+
+## 📋 检测逻辑说明
+
+### 当前脚本的工作方式
+
+**auo-auto-switch** 和 **auo-quick-test** 都是**一次性执行**的脚本：
+
+```
+运行脚本 → 检测所有配置 → 找到可用的并切换 → 退出
+```
+
+**特点：**
+- ✅ 简单可靠
+- ✅ 不占用系统资源
+- ✅ 手动控制
+- ❌ 不会持续监控
+- ❌ 需要手动运行
+
+---
+
+## 🔄 后台监控方案对比
+
+### 方案 1：按需手动运行（推荐 ⭐）
+
+**使用场景：**
+- 每天开始工作时运行一次
+- 遇到问题时手动切换
+- 对端点稳定性有信心
+
+**使用方法：**
+```bash
+# 每天早上
+auo-auto-switch
+auo
+
+# 遇到问题
+# Ctrl+C 退出
+auo-auto-switch
+auo
+/resume
+```
+
+**优点：**
+- 不消耗系统资源
+- 不消耗 API 配额
+- 完全可控
+
+**缺点：**
+- 需要手动操作
+
+---
+
+### 方案 2：定时任务（cron）- 适合稳定环境
+
+**使用场景：**
+- 端点偶尔不稳定
+- 希望自动恢复
+- 长时间工作时自动检查
+
+**设置方法：**
+
+1. **编辑 crontab**
+```bash
+crontab -e
+```
+
+2. **添加定时任务**（选择一个）
+
+```bash
+# 每小时检测一次（整点）
+0 * * * * /home/teng/.local/bin/auo-monitor
+
+# 每30分钟检测一次
+*/30 * * * * /home/teng/.local/bin/auo-monitor
+
+# 每15分钟检测一次
+*/15 * * * * /home/teng/.local/bin/auo-monitor
+
+# 每天早上9点检测
+0 9 * * * /home/teng/.local/bin/auo-monitor
+
+# 工作时间每小时检测（9-18点）
+0 9-18 * * * /home/teng/.local/bin/auo-monitor
+```
+
+3. **查看检测日志**
+```bash
+tail -f ~/.auo/monitor.log
+```
+
+**优点：**
+- 自动检测和切换
+- 无需手动干预
+- 适合长时间工作
+
+**缺点：**
+- 会消耗少量 API 配额（每次检测调用一次）
+- 可能有延迟（取决于检测间隔）
+
+---
+
+### 方案 3：创建守护进程 - 适合高可用需求
+
+**使用场景：**
+- 端点经常不稳定
+- 需要实时切换
+- 对可用性要求极高
+
+**实现方式：**
+创建一个持续运行的后台进程，实时监控。
+
+<function_calls>
+<invoke name="Write">
+<parameter name="content">#!/bin/bash
+# auo 守护进程
+# 持续监控当前配置，不可用时自动切换
+
+DAEMON_LOG="$HOME/.auo/daemon.log"
+PID_FILE="$HOME/.auo/daemon.pid"
+CHECK_INTERVAL=300  # 检测间隔（秒），默认5分钟
+
+# 检查是否已经在运行
+if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE")
+    if ps -p "$OLD_PID" > /dev/null 2>&1; then
+        echo "守护进程已在运行 (PID: $OLD_PID)"
+        exit 1
+    fi
+fi
+
+# 保存当前进程ID
+echo $$ > "$PID_FILE"
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] auo 守护进程启动 (PID: $$)" >> "$DAEMON_LOG"
+
+# 清理函数
+cleanup() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 守护进程停止" >> "$DAEMON_LOG"
+    rm -f "$PID_FILE"
+    exit 0
+}
+
+trap cleanup INT TERM
+
+# 主循环
+while true; do
+    # 运行监控检测
+    /home/teng/.local/bin/auo-monitor >> "$DAEMON_LOG" 2>&1
+
+    # 等待下一次检测
+    sleep $CHECK_INTERVAL
+done

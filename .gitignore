@@ -1,0 +1,35 @@
+# 日志文件
+*.log
+
+# 临时文件
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# PID 文件
+*.pid
+
+# 配置文件（不提交真实配置）
+config/config.json
+.auo/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# IDE 配置
+.vscode/
+.idea/
+*.sublime-*
+
+# 备份文件
+*.backup
+*.bak
+
+# Node modules（如果有）
+node_modules/
+
+# 测试输出
+test-output/
